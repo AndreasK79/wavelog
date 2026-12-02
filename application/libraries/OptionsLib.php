@@ -14,17 +14,83 @@ class OptionsLib {
         // Make Codeigniter functions available to library
         $this->CI = &get_instance();
 
-        // Force Migration to run on every page load
-        $this->CI->load->library('Migration');
-        $this->CI->migration->current();
+        // Only load CI_Migration when the database schema version differs from
+        // the configured target version.
+        if ($this->needs_migration()) {
+            $this->CI->load->library('Migration');
+            $this->CI->migration->current();
+        }
 
         //Load the options model
         $this->CI->load->model('options_model');
     }
 
+	 /**
+     * Check whether the database schema version differs from the configured
+     * migration_version without loading CI_Migration.
+     *
+     * Returns true whenever a migration is required or state cannot be
+     * confirmed, safely falling back to CI_Migration::current().
+     */
+    private function needs_migration()
+    {
+        if (!$this->CI->config->load('migration', FALSE, TRUE)) {
+            return true;
+        }
+
+        $migration_version = $this->CI->config->item('migration_version');
+
+        if (empty($this->CI->config->item('migration_enabled'))) {
+            return false;
+        }
+
+        if (!empty($this->CI->config->item('migration_auto_latest')) || $migration_version === NULL) {
+            return true;
+        }
+
+        if (empty($this->CI->db)) {
+            return true;
+        }
+
+        $target_version = (string) $migration_version;
+        $migration_table = $this->CI->config->item('migration_table') ?: 'migrations';
+        $migration_type = $this->CI->config->item('migration_type') ?: 'sequential';
+
+        $saved_db_debug = $this->CI->db->db_debug;
+        $this->CI->db->db_debug = FALSE;
+        $query = FALSE;
+
+        try {
+            $query = $this->CI->db->select('version')->limit(1)->get($migration_table);
+        } catch (\Throwable $e) {
+            $this->CI->db->reset_query();
+            return true;
+        } finally {
+            $this->CI->db->db_debug = $saved_db_debug;
+        }
+
+        if ($query === FALSE || $query->num_rows() === 0) {
+            $this->CI->db->reset_query();
+            return true;
+        }
+
+        $row = $query->row();
+        if (!isset($row->version)) {
+            return true;
+        }
+
+        $current_version = (string) $row->version;
+
+        if ($migration_type === 'sequential') {
+            return (int) $current_version !== (int) $target_version;
+        }
+
+        return $current_version !== $target_version;
+    }
+
     /**
      * Get an option from the options table
-     * 
+     *
      * @param string $option_name The name of the option to retrieve
      * @return mixed The value of the option, or null if not found
      */
@@ -48,7 +114,7 @@ class OptionsLib {
 
     /**
      * Update an option in the options table
-     * 
+     *
      * @param string $option_name The name of the option to update
      * @param mixed $option_value The new value of the option
      * @return bool True if the option was updated successfully, false otherwise
@@ -62,7 +128,7 @@ class OptionsLib {
 
     /**
      * Get the current theme for the user, either from session data or from the global configuration
-     * 
+     *
      * @return string The name of the current theme
      */
     function get_theme() {
@@ -75,7 +141,7 @@ class OptionsLib {
 
     /**
      * Get the logo for the current theme, or a specific theme if provided
-     * 
+     *
      * @param string $logo_location The location of the logo to retrieve (e.g. 'header_logo', 'main_logo')
      * @param string|null $theme The name of the theme to retrieve the logo for, or null to use the current theme
      * @return string The name of the logo file, or 'no_logo_found' if the logo is not found
@@ -100,7 +166,7 @@ class OptionsLib {
 
     /**
      * Get the custom map options for the user, either from the database or from default values
-     * 
+     *
      * @param bool $visitor Whether the user is a visitor (true) or a logged-in user (false)
      * @param string|null $slug The slug of the user to retrieve options for, or null to use the current user
      * @return string A JSON-encoded string of the custom map options
