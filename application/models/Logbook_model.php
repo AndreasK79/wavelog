@@ -1895,23 +1895,18 @@ class Logbook_model extends CI_Model {
 			$lotwrdate = $qso->COL_LOTW_QSLRDATE;
 		}
 
-		$qrz_modified=false;
 		if ($qrz_sent == 'N' && $qso->COL_QRZCOM_QSO_UPLOAD_STATUS != $qrz_sent) {
 			$qrzsdate = null;
-			$qrz_modified=true;
 		} elseif (!$qso->COL_QRZCOM_QSO_UPLOAD_DATE || $qso->COL_QRZCOM_QSO_UPLOAD_STATUS != $qrz_sent) {
 			$qrzsdate = date('Y-m-d H:i:s');
-			$qrz_modified=true;
 		} else {
 			$qrzsdate = $qso->COL_QRZCOM_QSO_UPLOAD_DATE;
 		}
 
 		if ($qrz_rcvd == 'N' && $qso->COL_QRZCOM_QSO_DOWNLOAD_STATUS != $qrz_rcvd) {
 			$qrzrdate = null;
-			$qrz_modified=true;
 		} elseif (!$qso->COL_QRZCOM_QSO_DOWNLOAD_DATE || $qso->COL_QRZCOM_QSO_DOWNLOAD_STATUS != $qrz_rcvd) {
 			$qrzrdate = date('Y-m-d H:i:s');
-			$qrz_modified=true;
 		} else {
 			$qrzrdate = $qso->COL_QRZCOM_QSO_DOWNLOAD_DATE;
 		}
@@ -1930,20 +1925,6 @@ class Logbook_model extends CI_Model {
 			$clublogrdate = date('Y-m-d H:i:s');
 		} else {
 			$clublogrdate = $qso->COL_CLUBLOG_QSO_DOWNLOAD_DATE;
-		}
-
-		$clublog_modified = false;
-		if ($qso->COL_CLUBLOG_QSO_UPLOAD_STATUS != $clublog_sent) {
-			$clublog_modified = true;
-		}
-		if ($qso->COL_CLUBLOG_QSO_DOWNLOAD_STATUS != $clublog_rcvd) {
-			$clublog_modified = true;
-		}
-		if ($qso->COL_CLUBLOG_QSO_UPLOAD_DATE != $clublogsdate) {
-			$clublog_modified = true;
-		}
-		if ($qso->COL_CLUBLOG_QSO_DOWNLOAD_DATE != $clublogrdate) {
-			$clublog_modified = true;
 		}
 
 		if ($dcl_sent == 'N' && $qso->COL_DCL_QSL_SENT != $dcl_sent) {
@@ -2080,26 +2061,20 @@ class Logbook_model extends CI_Model {
 			$data = array_merge($data, $this->station_move_fields($this->station_row($stationId), $their, $data['COL_ANT_PATH']));
 		}
 
-		if ($this->exists_hrdlog_credentials($data['station_id']) && !$qrz_modified) {
+		if ($this->exists_hrdlog_credentials($data['station_id'])) {
 			$data['COL_HRDLOG_QSO_UPLOAD_STATUS'] = 'M';
 		}
 
-		$old_qrz=($qso->COL_QRZCOM_QSO_UPLOAD_STATUS ?? '');
-		if ( ($old_qrz == 'I' || $old_qrz == 'Y') && ($this->exists_qrz_api_key($data['station_id']) && !$qrz_modified) ) {	// Update only to "M" if uploaded before or Invalid (may be correct after update)
-			$data['COL_QRZCOM_QSO_UPLOAD_STATUS'] = 'M';
-		}
-
 		$clublog_relevant_update = $this->has_non_routing_changes($qso, $data);
-
-		$old_clublog = ($qso->COL_CLUBLOG_QSO_UPLOAD_STATUS ?? '');
-		if (($old_clublog == 'I' || $old_clublog == 'Y') && $clublog_relevant_update && !$clublog_modified) {
-			$data['COL_CLUBLOG_QSO_UPLOAD_STATUS'] = 'M';
-		}
 
 		$this->db->where('COL_PRIMARY_KEY', $this->input->post('id'));
 		$data = $this->sanitize_utf8($data);
 		try {
 			$this->db->update($this->config->item('table_name'), $data);
+			$this->set_qrzcom_modified($this->input->post('id'));
+			if ($clublog_relevant_update) {
+				$this->set_clublog_modified($this->input->post('id'));
+			}
 			$retvals['success']=true;
 			$this->notify_qso_change($station_profile->user_id);
 			$this->notify_contest_change($this->contest_session_for_notify($this->input->post('id', true)));
@@ -2264,9 +2239,38 @@ class Logbook_model extends CI_Model {
 	}
 
 
+	/**
+	 * Collect callbook-like fields (name, QTH, grid, ...) from previous QSOs with this call.
+	 * Scans the newest N QSOs across all station profiles of the logged-in user; N is the
+	 * user setting qso/prefill_lookback (0-10, default 10). 0 skips the logbook scan
+	 * entirely, so only the callbook is used for prefill.
+	 *
+	 * @param string $callsign Callsign to look up (exact match on COL_CALL)
+	 * @return array Keys name, qra, qth, iota, email, qslvia, state, us_county, ituz, cqz; '' when unknown
+	 */
 	public function get_callsign_all_info($callsign) {
 		$table_name = $this->config->item('table_name');
 		$user_id = $this->session->userdata('user_id');
+
+		$result = array(
+			'name' => '',
+			'qra' => '',
+			'qth' => '',
+			'iota' => '',
+			'email' => '',
+			'qslvia' => '',
+			'state' => '',
+			'us_county' => '',
+			'ituz' => '',
+			'cqz' => ''
+		);
+
+		$this->load->model('user_options_model');
+		$lookback = (int) ($this->user_options_model->get_options('qso', array('option_name' => 'prefill_lookback', 'option_key' => 'count'))->row()->option_value ?? 10);
+		$lookback = max(0, min(10, $lookback));
+		if ($lookback === 0) {
+			return $result;
+		}
 
 		$sql = "
 			SELECT
@@ -2285,23 +2289,10 @@ class Logbook_model extends CI_Model {
 			WHERE COL_CALL = ?
 			AND station_profile.user_id = ?
 			ORDER BY COL_TIME_ON DESC
-			LIMIT 10
+			LIMIT ?
 		";
 
-		$query = $this->db->query($sql, array($callsign, $user_id));
-
-		$result = array(
-			'name' => '',
-			'qra' => '',
-			'qth' => '',
-			'iota' => '',
-			'email' => '',
-			'qslvia' => '',
-			'state' => '',
-			'us_county' => '',
-			'ituz' => '',
-			'cqz' => ''
-		);
+		$query = $this->db->query($sql, array($callsign, $user_id, $lookback));
 
 		if ($query->num_rows() > 0) {
 			// Iterate through results to find first non-empty value for each field
@@ -5170,11 +5161,19 @@ class Logbook_model extends CI_Model {
 		}
 	}
 
+	/**
+	 * Get the date to start LoTW QSL downloads from for a user.
+	 * Returns the skip date when no QSOs exist, the latest COL_LOTW_QSLRDATE when confirmed QSOs exist,
+	 * or one day before the earliest COL_TIME_ON (clamped to NOW()) when only unconfirmed QSOs exist.
+	 *
+	 * @param int|string $user_id User ID
+	 * @return string MySQL datetime string
+	 */
 	function lotw_last_qsl_date($user_id) {
-		$sql = "SELECT MAX(COALESCE(COL_LOTW_QSLRDATE, '1900-01-01 00:00:00')) MAXDATE, COUNT(1) as QSOS
+		$sql = "SELECT COALESCE(MAX(COL_LOTW_QSLRDATE), LEAST(DATE_SUB(MIN(COL_TIME_ON), INTERVAL 1 DAY), NOW())) AS MAXDATE, COUNT(1) AS QSOS
 		    FROM " . $this->config->item('table_name') . " INNER JOIN station_profile ON (" . $this->config->item('table_name') . ".station_id = station_profile.station_id)
-		    WHERE station_profile.user_id=" . $user_id;
-		$query = $this->db->query($sql);
+		    WHERE station_profile.user_id = ?";
+		$query = $this->db->query($sql, array($user_id));
 		$row = $query->row();
 
 		if ($row->QSOS == 0) {
